@@ -1,0 +1,34 @@
+#!/bin/bash
+# SUDO_ASKPASS helper for `sudo -A`: ask for the password in a terminal window
+# on the desktop and hand it to sudo through a private FIFO, so the program
+# that ran sudo never sees it. The window shows the command that asks for
+# root. Esc, an empty password or 2 minutes without input stops sudo.
+#
+# The window opens with xdg-terminal-exec (through uwsm-app when present).
+# CLAUDE_SUDO_APP_ID sets its app id; Omarchy floats org.omarchy.terminal.
+set -u
+
+dir=$(mktemp -d "${XDG_RUNTIME_DIR:-/tmp}/sudo-askpass.XXXXXX") || exit 1
+trap 'rm -rf "$dir"' EXIT
+mkfifo -m 600 "$dir/pw" || exit 1
+
+# The parent of an askpass helper is sudo itself.
+request=$(tr '\0' ' ' </proc/$PPID/cmdline 2>/dev/null)
+
+prompt='
+printf "\n  root 권한 요청\n\n  %s\n\n" "$2"
+if command -v gum >/dev/null; then
+  pw=$(gum input --password --placeholder "비밀번호 (Esc: 거부)" --prompt "  > ") || pw=
+else
+  read -rsp "  비밀번호: " pw || pw=
+fi
+# Write nothing on Esc, so sudo stops instead of asking again.
+if [ -n "$pw" ]; then printf "%s\n" "$pw" >"$1"; else : >"$1"; fi
+'
+launch=(xdg-terminal-exec "--app-id=${CLAUDE_SUDO_APP_ID:-org.omarchy.terminal}" --title="sudo password")
+command -v uwsm-app >/dev/null && launch=(uwsm-app -- "${launch[@]}")
+setsid "${launch[@]}" -e bash -c "$prompt" sudo-askpass "$dir/pw" "${request:-sudo}" >/dev/null 2>&1 &
+
+pw=$(timeout 120 cat "$dir/pw")
+[ -n "$pw" ] || exit 1
+printf '%s\n' "$pw"

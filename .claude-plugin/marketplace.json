@@ -1,0 +1,17 @@
+{
+  "name": "sudo-otp",
+  "owner": {
+    "name": "Jaeyoon Choi"
+  },
+  "metadata": {
+    "description": "Marketplace for the sudo-otp plugin"
+  },
+  "plugins": [
+    {
+      "name": "sudo-otp",
+      "source": "./",
+      "description": "Gets Claude Code root without the sudo password in the chat: a password window on the desktop at the PC, or a one-time code from the phone's authenticator app that turns on passwordless sudo for a few hours over Remote Control.",
+      "version": "1.0.0"
+    }
+  ]
+}

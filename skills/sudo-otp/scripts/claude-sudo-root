@@ -1,0 +1,239 @@
+#!/usr/bin/python3 -I
+"""Root side of claude-sudo. install.sh copies it to /usr/local/sbin and fills
+in OWNER. Run it only through sudo.
+
+/etc/sudoers.d/91-claude-sudo-otp lets the owner run "otp CODE [HOURS]" and
+"off" without a password: a fresh TOTP code from the owner's phone is the proof.
+"grant", "setup" and "unlock" match no NOPASSWD rule, so they need the password.
+"""
+import base64
+import fcntl
+import hashlib
+import hmac
+import json
+import os
+import re
+import shutil
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+
+OWNER = "@OWNER@"
+STATE_DIR = "/var/lib/claude-sudo"
+KEY = STATE_DIR + "/totp.key"
+STATE = STATE_DIR + "/state.json"
+LOCK = STATE_DIR + "/lock"
+RULE_DIR = "/run/claude-sudo"
+RULE = RULE_DIR + "/remote"
+UNIT = "claude-sudo-expire"
+PERIOD = 30
+WINDOW = range(-2, 2)  # accept codes up to 60 s old and 30 s early
+MAX_FAILURES = 5
+
+
+os.environ["PATH"] = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+
+def die(msg, code=1):
+    print(f"claude-sudo: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def tool(name):
+    path = shutil.which(name)
+    if not path:
+        die(f"{name} not found")
+    return path
+
+
+def log(msg):
+    subprocess.run([tool("logger"), "-t", "claude-sudo", msg], check=False)
+
+
+def totp(secret, counter):
+    mac = hmac.new(secret, struct.pack(">Q", counter), hashlib.sha1).digest()
+    off = mac[-1] & 0x0F
+    value = struct.unpack(">I", mac[off:off + 4])[0] & 0x7FFFFFFF
+    return f"{value % 1_000_000:06d}"
+
+
+def match_code(secret, code, last_step, now=None):
+    """Return the time step that CODE belongs to, or None. Steps at or before
+    last_step are refused, so a code that was used once cannot be used again."""
+    step = int(time.time() if now is None else now) // PERIOD
+    for s in (step + d for d in WINDOW):
+        if s > last_step and hmac.compare_digest(totp(secret, s), code):
+            return s
+    return None
+
+
+def load_state():
+    try:
+        with open(STATE) as f:
+            s = json.load(f)
+        return {"failures": int(s.get("failures", 0)), "last_step": int(s.get("last_step", 0))}
+    except FileNotFoundError:
+        return {"failures": 0, "last_step": 0}
+
+
+def write_private(path, data):
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".tmp.")
+    try:
+        os.fchmod(fd, 0o600)
+        os.write(fd, data)
+        os.fsync(fd)
+        os.close(fd)
+        os.replace(tmp, path)
+    except BaseException:
+        os.unlink(tmp)
+        raise
+
+
+def save_state(state):
+    write_private(STATE, json.dumps(state).encode())
+
+
+def locked():
+    os.makedirs(STATE_DIR, mode=0o700, exist_ok=True)
+    f = open(LOCK, "w")
+    fcntl.flock(f, fcntl.LOCK_EX)
+    return f
+
+
+def parse_hours(args):
+    if not args:
+        return 4
+    if len(args) == 1 and re.fullmatch(r"[0-9]{1,2}", args[0]) and 1 <= int(args[0]) <= 24:
+        return int(args[0])
+    die("hours must be 1 to 24", 2)
+
+
+def systemctl(*args):
+    subprocess.run([tool("systemctl"), *args], check=False,
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def grant(hours):
+    os.makedirs(RULE_DIR, mode=0o755, exist_ok=True)
+    # sudo skips file names that contain a dot, so the temporary file is never read.
+    fd, tmp = tempfile.mkstemp(dir=RULE_DIR, prefix=".rule.")
+    try:
+        os.fchmod(fd, 0o440)
+        os.write(fd, f"{OWNER} ALL=(ALL:ALL) NOPASSWD: ALL\n".encode())
+        os.close(fd)
+        subprocess.run([tool("visudo"), "-cqf", tmp], check=True)
+        os.replace(tmp, RULE)
+    except BaseException:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+        raise
+    systemctl("stop", f"{UNIT}.timer", f"{UNIT}.service")
+    systemctl("reset-failed", f"{UNIT}.timer", f"{UNIT}.service")
+    r = subprocess.run([tool("systemd-run"), "--quiet", f"--unit={UNIT}",
+                        f"--on-active={hours}h", "--timer-property=AccuracySec=1min",
+                        tool("rm"), "-f", RULE])
+    if r.returncode != 0:
+        os.unlink(RULE)
+        die("could not start the expiry timer, so the rule was removed")
+    print(f"claude-sudo: on for {hours} h")
+
+
+def revoke():
+    if os.path.exists(RULE):
+        os.unlink(RULE)
+    systemctl("stop", f"{UNIT}.timer")
+    print("claude-sudo: off")
+
+
+def cmd_otp(args):
+    if len(args) not in (1, 2) or not re.fullmatch(r"[0-9]{6}", args[0]):
+        die("usage: otp CODE [HOURS] (CODE is 6 digits)", 2)
+    code, hours = args[0], parse_hours(args[1:])
+    with locked():
+        state = load_state()
+        if state["failures"] >= MAX_FAILURES:
+            log("otp refused: locked")
+            die(f"locked after {MAX_FAILURES} wrong codes. Run 'claude-sudo unlock' at the PC.")
+        try:
+            with open(KEY, "rb") as f:
+                secret = base64.b32decode(f.read().strip())
+        except FileNotFoundError:
+            die("no OTP key yet. Run 'claude-sudo setup' at the PC.")
+        step = match_code(secret, code, state["last_step"])
+        if step is None:
+            state["failures"] += 1
+            save_state(state)
+            left = MAX_FAILURES - state["failures"]
+            log(f"otp refused: wrong or used code, {left} tries left")
+            time.sleep(2)
+            die(f"wrong, expired or already used code ({left} tries left before lock)")
+        save_state({"failures": 0, "last_step": step})
+        grant(hours)
+        log(f"on for {hours} h by OTP")
+
+
+def cmd_setup():
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        die("run setup in a terminal: the key is shown only on that screen")
+    secret = os.urandom(20)
+    b32 = base64.b32encode(secret).decode().rstrip("=")
+    host = socket.gethostname()
+    uri = (f"otpauth://totp/claude-sudo:{OWNER}@{host}?secret={b32}"
+           f"&issuer=claude-sudo&algorithm=SHA1&digits=6&period={PERIOD}")
+    with locked():
+        print("\n  휴대폰 인증 앱(Google Authenticator 등)으로 QR 코드를 스캔하세요.\n")
+        subprocess.run([tool("qrencode"), "-t", "ANSIUTF8", "-m", "2", uri])
+        print("  직접 입력할 키:", " ".join(b32[i:i + 4] for i in range(0, len(b32), 4)))
+        print()
+        for _ in range(3):
+            code = re.sub(r"\s", "", input("  앱에 뜬 6자리 코드 (확인용): "))
+            step = match_code(secret, code, 0) if re.fullmatch(r"[0-9]{6}", code) else None
+            if step is not None:
+                break
+            print("  코드가 맞지 않습니다.")
+        else:
+            print("\n  설정하지 않았습니다. 이전 키가 있으면 그대로 둡니다.")
+            input("  Enter로 닫기")
+            sys.exit(1)
+        write_private(KEY, (b32 + "\n").encode())
+        save_state({"failures": 0, "last_step": step})
+    log("new OTP key set up")
+    input("\n  설정했습니다. 이전 키가 있었다면 더는 쓸 수 없습니다. Enter로 닫기")
+    print("\033[2J\033[3J\033[H", end="", flush=True)
+
+
+def cmd_unlock():
+    with locked():
+        state = load_state()
+        state["failures"] = 0
+        save_state(state)
+    log("unlocked")
+    print("claude-sudo: unlocked")
+
+
+def main(argv):
+    if os.geteuid() != 0:
+        die("run through sudo")
+    if not re.fullmatch(r"[a-z_][a-z0-9_-]*", OWNER):
+        die("OWNER is not set: install this file with install.sh")
+    cmd, args = (argv[1], argv[2:]) if len(argv) > 1 else ("", [])
+    if cmd == "otp":
+        cmd_otp(args)
+    elif cmd == "off" and not args:
+        revoke()
+    elif cmd == "grant":
+        grant(parse_hours(args))
+        log(f"on for {parse_hours(args)} h by password")
+    elif cmd == "setup" and not args:
+        cmd_setup()
+    elif cmd == "unlock" and not args:
+        cmd_unlock()
+    else:
+        die("usage: otp CODE [HOURS] | off | grant [HOURS] | setup | unlock", 2)
+
+
+if __name__ == "__main__":
+    main(sys.argv)

@@ -1,0 +1,71 @@
+#!/bin/bash
+# Allow sudo without a password for a few hours, so Claude Code can run root
+# commands while the user is away (every "sudo ..." command still asks for
+# approval in Claude Code).
+#
+#   claude-sudo otp CODE [hours]   turn on with a 6-digit code from the phone's authenticator app
+#   claude-sudo on [hours]         turn on with the sudo password (at the PC)
+#   claude-sudo off                turn off now (no password)
+#   claude-sudo status             show whether it is on and until when
+#   claude-sudo setup              make a new OTP key; shows a QR code in a window on the PC
+#   claude-sudo unlock             clear the lock after 5 wrong codes (password)
+#
+# Hours default to 4, at most 24. The root side is /usr/local/sbin/claude-sudo-root.
+set -euo pipefail
+
+helper=/usr/local/sbin/claude-sudo-root
+unit=claude-sudo-expire
+askpass=$(dirname "$(readlink -f "$0")")/sudo-askpass
+
+root() {
+	if [ -t 0 ]; then
+		sudo "$helper" "$@"
+	else
+		SUDO_ASKPASS=${SUDO_ASKPASS:-$askpass} sudo -A "$helper" "$@"
+	fi
+}
+
+case "${1:-status}" in
+otp)
+	shift
+	exec sudo -n "$helper" otp "$@"
+	;;
+on)
+	shift
+	root grant "$@"
+	;;
+off)
+	exec sudo -n "$helper" off
+	;;
+unlock)
+	root unlock
+	;;
+setup)
+	if [ -t 0 ] && [ -t 1 ]; then
+		exec sudo "$helper" setup
+	fi
+	# The key must appear only on the PC screen, never in a captured output.
+	launch=(xdg-terminal-exec "--app-id=${CLAUDE_SUDO_APP_ID:-org.omarchy.terminal}" --title="claude-sudo setup")
+	command -v uwsm-app >/dev/null && launch=(uwsm-app -- "${launch[@]}")
+	setsid "${launch[@]}" -e bash -c 'sudo "$1" setup || read -rp "  실패했습니다. Enter로 닫기"' \
+		claude-sudo "$helper" >/dev/null 2>&1 &
+	echo "claude-sudo: setup window opened on the PC"
+	;;
+status)
+	if [ -e /run/claude-sudo/remote ]; then
+		next=$(systemctl list-timers "$unit.timer" --output=json 2>/dev/null | jq -r '.[0].next // empty')
+		if [ -n "$next" ]; then
+			end=$((next / 1000000))
+			echo "claude-sudo: on until $(date -d "@$end" '+%F %R') ($(((end - $(date +%s)) / 60)) min left)"
+		else
+			echo "claude-sudo: on until the next boot (no expiry timer)"
+		fi
+	else
+		echo "claude-sudo: off"
+	fi
+	;;
+*)
+	echo "usage: claude-sudo otp CODE [hours] | on [hours] | off | status | setup | unlock" >&2
+	exit 2
+	;;
+esac
