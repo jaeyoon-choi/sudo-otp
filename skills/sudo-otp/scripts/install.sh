@@ -44,9 +44,6 @@ Cmnd_Alias CLAUDE_SUDO_OTP = /usr/local/sbin/claude-sudo-root otp *, /usr/local/
 $user ALL=(root) NOPASSWD: CLAUDE_SUDO_OTP
 EOF
 echo 'd /run/claude-sudo 0755 root root -' >"$stage/claude-sudo.conf"
-for f in 90-claude-sudo 91-claude-sudo-otp; do
-	visudo -cqf "$stage/$f" || die "$f does not pass visudo"
-done
 
 if sudo -n true 2>/dev/null; then
 	as_root=(sudo -n)
@@ -64,8 +61,11 @@ fi
 	install -m 644 -o root -g root "$s/claude-sudo.conf" /etc/tmpfiles.d/claude-sudo.conf
 	systemd-tmpfiles --create /etc/tmpfiles.d/claude-sudo.conf
 	# sudo skips names that contain a dot, so the .new files are never read.
+	# visudo runs as root here: the rule in /run/claude-sudo is readable only by root.
 	for f in 90-claude-sudo 91-claude-sudo-otp; do
 		install -m 440 -o root -g root "$s/$f" "/etc/sudoers.d/.$f.new"
+		visudo -cqf "/etc/sudoers.d/.$f.new" ||
+			{ rm -f /etc/sudoers.d/.*.new; echo "install.sh: $f does not pass visudo" >&2; exit 1; }
 	done
 	for f in 90-claude-sudo 91-claude-sudo-otp; do
 		mv -f "/etc/sudoers.d/.$f.new" "/etc/sudoers.d/$f"
